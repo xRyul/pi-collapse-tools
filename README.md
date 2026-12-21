@@ -50,19 +50,11 @@ pi install git:github.com/xRyul/pi-collapse-tools
 
 ## What it does (technical)
 
-This extension **overrides** pi’s built-in tools by registering tools with the same names, *but only for the tools you enabled* via `--tools` / `--no-tools` (default: `read,bash,edit,write`).
-
-It delegates execution to the built-in implementations, but changes rendering so output is collapsed by default.
-
-Examples:
-- Default tools: `pi` → wraps `read`, `bash`, `edit`, `write`
-- Read-only: `pi --tools read,grep,find,ls` → also wraps `grep`, `find`, `ls`
-- No tools: `pi --no-tools` → wraps nothing (does not re-enable tools)
+This extension registers **no tools**. It wraps renderers with `pi.registerToolRenderer` for `read`, `bash`, `edit`, `write`, `grep`, `find` and `ls`, so output is collapsed by default for whichever tool owns that name: pi's built-in, or another extension's replacement. Execution, prompts and parameters are untouched, and it never enables a tool you did not enable with `--tools` / `--no-tools`.
 
 ## Notes
 
-- Because it overrides built-in tools, pi will show a warning about tool overrides at startup.
-- If you use another extension that also overrides these tools, they may conflict.
+- It works alongside extensions that replace built-in tools: no tool-name conflict, and their tools render collapsed.
 
 ## Development
 
