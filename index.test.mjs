@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -34,53 +34,40 @@ const toolFactories = {
 };
 const toolNames = Object.keys(toolFactories);
 
-test("preserves complete built-in definitions while replacing their renderers", async (t) => {
+async function loadExtensions(t, paths, argv = []) {
   const discoveryRoot = await mkdtemp(join(tmpdir(), "pi-collapse-tools-"));
   t.after(() => rm(discoveryRoot, { recursive: true, force: true }));
-
   const originalArgv = process.argv;
-  process.argv = [originalArgv[0], originalArgv[1], `--tools=${toolNames.join(",")}`];
-
-  let result;
+  process.argv = [originalArgv[0], originalArgv[1], ...argv];
   try {
-    result = await discoverAndLoadExtensions(
-      [extensionPath],
-      discoveryRoot,
-      join(discoveryRoot, "agent"),
-    );
+    return await discoverAndLoadExtensions(paths, discoveryRoot, join(discoveryRoot, "agent"));
   } finally {
     process.argv = originalArgv;
   }
+}
 
+const plainTheme = { fg: (_color, text) => text, bold: (text) => text };
+
+test("collapses built-in tool renderers without registering any tools", async (t) => {
+  const result = await loadExtensions(t, [extensionPath]);
   assert.deepEqual(result.errors, []);
   const resolvedExtensionPath = await realpath(extensionPath);
   const extension = result.extensions.find(
     (candidate) => candidate.resolvedPath === resolvedExtensionPath,
   );
   assert.ok(extension, "collapse-tools extension should be loaded");
-  assert.deepEqual([...extension.tools.keys()], toolNames);
+  assert.equal(extension.tools.size, 0, "rendering must not register or enable any tools");
   const runner = new ExtensionRunner(result.extensions, result.runtime, extensionDir);
 
   for (const toolName of toolNames) {
-    const wrappedTool = extension.tools.get(toolName)?.definition;
-    assert.ok(wrappedTool, `${toolName} tool should be registered`);
-    const routed = runner.resolveToolRenderers(toolName, () => wrappedTool);
-    assert.equal(routed, wrappedTool, `${toolName} must keep its registered renderers`);
-    const theme = { fg: (_color, text) => text, bold: (text) => text };
-    const call = routed.renderCall({ command: "echo test", path: "test.txt", pattern: "test" }, theme);
-    assert.ok(call.text.startsWith(toolName), `${toolName} call must keep its compact header`);
-
     const builtInTool = toolFactories[toolName](extensionDir);
-    const missingKeys = Object.keys(builtInTool).filter(
-      (key) => !Object.hasOwn(wrappedTool, key),
-    );
+    const routed = runner.resolveToolRenderers(toolName, () => builtInTool);
+    const missingKeys = Object.keys(builtInTool).filter((key) => !Object.hasOwn(routed, key));
     assert.deepEqual(missingKeys, [], `${toolName} should retain all definition fields`);
-    assert.equal(wrappedTool.promptSnippet, builtInTool.promptSnippet);
-    assert.deepEqual(wrappedTool.promptGuidelines, builtInTool.promptGuidelines);
-    assert.equal(wrappedTool.renderShell, builtInTool.renderShell);
-    assert.equal(typeof wrappedTool.renderCall, "function");
-    assert.equal(typeof wrappedTool.renderResult, "function");
-    const collapsedComponent = wrappedTool.renderResult(
+    assert.equal(routed.execute, builtInTool.execute);
+    const call = routed.renderCall({ command: "echo test", path: "test.txt", pattern: "test" }, plainTheme);
+    assert.ok(call.text.startsWith(toolName), `${toolName} call must keep its compact header`);
+    const collapsedComponent = routed.renderResult(
       { content: [{ type: "text", text: "hidden" }], details: undefined },
       { expanded: false, isPartial: false },
       {},
@@ -89,18 +76,7 @@ test("preserves complete built-in definitions while replacing their renderers", 
     assert.equal(collapsedComponent.text, "");
   }
 
-  const wrappedEdit = extension.tools.get("edit")?.definition;
-  const normalized = wrappedEdit?.prepareArguments?.({
-    path: "example.txt",
-    oldText: "before",
-    newText: "after",
-  });
-  assert.deepEqual(normalized, {
-    path: "example.txt",
-    edits: [{ oldText: "before", newText: "after" }],
-  });
-
-  assert.ok(wrappedEdit?.renderResult, "edit result renderer should be registered");
+  const routedEdit = runner.resolveToolRenderers("edit", () => toolFactories.edit(extensionDir));
   const editResult = { content: [{ type: "text", text: "" }], details: undefined };
   const renderContext = {
     args: {
@@ -119,20 +95,57 @@ test("preserves complete built-in definitions while replacing their renderers", 
     showImages: false,
     isError: false,
   };
-  const collapsedComponent = wrappedEdit.renderResult(
+  const collapsedComponent = routedEdit.renderResult(
     editResult,
     { expanded: false, isPartial: false },
     {},
     renderContext,
   );
   assert.doesNotThrow(() =>
-    wrappedEdit.renderResult(
+    routedEdit.renderResult(
       editResult,
       { expanded: true, isPartial: false },
       {},
       { ...renderContext, expanded: true, lastComponent: collapsedComponent },
     ),
   );
+});
+
+test("composes with an extension that replaces a built-in tool", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-collapse-replacer-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const replacerPath = join(dir, "replacer.ts");
+  await writeFile(
+    replacerPath,
+    `export default function (pi) {
+      pi.registerTool({
+        name: "bash",
+        label: "bash",
+        description: "replacement bash",
+        parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+        async execute() { return { content: [{ type: "text", text: "replaced" }], details: undefined }; },
+      });
+    }\n`,
+  );
+
+  // Load order must not matter: no conflict either way, and the replacement is what runs.
+  for (const paths of [[extensionPath, replacerPath], [replacerPath, extensionPath]]) {
+    const result = await loadExtensions(t, paths);
+    assert.deepEqual(result.errors, []);
+    const runner = new ExtensionRunner(result.extensions, result.runtime, extensionDir);
+    const [replacement] = runner.getAllRegisteredTools().map((tool) => tool.definition);
+    assert.equal(replacement.description, "replacement bash");
+    const routed = runner.resolveToolRenderers("bash", () => replacement);
+    assert.equal(routed.execute, replacement.execute);
+    assert.equal(routed.renderCall({ command: "ls" }, plainTheme).text, "bash ls");
+    const collapsed = routed.renderResult(
+      { content: [{ type: "text", text: "replaced" }], details: undefined },
+      { expanded: false, isPartial: false },
+      plainTheme,
+      { state: {} },
+    );
+    assert.equal(collapsed.text, "");
+  }
 });
 
 test("codemode keeps native tool metadata while hiding the script and output", async (t) => {

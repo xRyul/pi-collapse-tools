@@ -4,22 +4,13 @@
  * Shows full tool call with parameters, but hides output by default.
  * Press Cmd+O (or Ctrl+O) to expand and view full output.
  *
- * Note: extension-registered tools are enabled by default in pi. To avoid
- * accidentally enabling tools the user did not request, this extension only
- * overrides the built-in tools enabled via `--tools` / `--no-tools`.
+ * It only wraps renderers (via `registerToolRenderer`): it registers no tools,
+ * so it never enables a tool and composes with extensions that replace the
+ * built-in tools (their implementation runs, rendered collapsed).
  */
 
 import type { CodemodeToolDetails, ExtensionAPI, ToolRenderers } from "@earendil-works/pi-coding-agent";
-import {
-  createBashToolDefinition,
-  createEditToolDefinition,
-  createFindToolDefinition,
-  createGrepToolDefinition,
-  createLsToolDefinition,
-  createReadToolDefinition,
-  createWriteToolDefinition,
-  estimateTokens,
-} from "@earendil-works/pi-coding-agent";
+import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text } from "@earendil-works/pi-tui";
 
 // Render the tool call line showing tool name + key parameters
@@ -239,82 +230,11 @@ function makeCodemodeRenderers(
   };
 }
 
-type BuiltInToolName = "read" | "bash" | "edit" | "write" | "grep" | "find" | "ls";
-
-const VALID_TOOL_NAMES: BuiltInToolName[] = ["read", "bash", "edit", "write", "grep", "find", "ls"];
-const VALID_TOOL_SET = new Set<string>(VALID_TOOL_NAMES);
-const DEFAULT_TOOL_NAMES: BuiltInToolName[] = ["read", "bash", "edit", "write"];
-
-function parseToolSelectionFromArgv(argv: string[]): {
-  noTools: boolean;
-  noBuiltinTools: boolean;
-  tools?: BuiltInToolName[];
-} {
-  let noTools = false;
-  let noBuiltinTools = false;
-  let toolsRaw: string | undefined;
-
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === "--no-tools" || arg === "-nt") {
-      noTools = true;
-      continue;
-    }
-
-    if (arg === "--no-builtin-tools" || arg === "-nbt") {
-      noBuiltinTools = true;
-      continue;
-    }
-
-    // Support pi's long + short flag forms, including `--tools=<list>` / `-t=<list>`.
-    if ((arg === "--tools" || arg === "-t") && i + 1 < argv.length) {
-      toolsRaw = argv[i + 1];
-      i++;
-      continue;
-    }
-
-    if (arg.startsWith("--tools=")) {
-      toolsRaw = arg.slice("--tools=".length);
-      continue;
-    }
-
-    if (arg.startsWith("-t=")) {
-      toolsRaw = arg.slice("-t=".length);
-      continue;
-    }
-  }
-
-  if (!toolsRaw) return { noTools, noBuiltinTools, tools: undefined };
-
-  const parsed = toolsRaw
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
-    .filter((name) => VALID_TOOL_SET.has(name)) as BuiltInToolName[];
-
-  // Dedupe while keeping order
-  const seen = new Set<string>();
-  const tools = parsed.filter((name) => (seen.has(name) ? false : (seen.add(name), true)));
-
-  return { noTools, noBuiltinTools, tools };
-}
-
-function getToolNamesToOverride(): BuiltInToolName[] {
-  const { noTools, noBuiltinTools, tools } = parseToolSelectionFromArgv(process.argv.slice(2));
-
-  // Mirror pi semantics for built-in tool wrapping:
-  // - default: read,bash,edit,write
-  // - --tools / -t: explicit allowlist (filtered to built-in tool names)
-  // - --no-tools / -nt: none (unless --tools is also specified)
-  // - --no-builtin-tools / -nbt: built-ins disabled by default, unless explicitly allowlisted
-  if (noTools) return tools ?? [];
-  if (noBuiltinTools) return tools ?? [];
-  return tools ?? DEFAULT_TOOL_NAMES;
-}
+// Built-in tool names whose rendering is collapsed. Whichever tool currently owns the name
+// (pi's built-in or another extension's replacement) keeps its definition and execution.
+const COLLAPSED_TOOL_NAMES = new Set(["read", "bash", "edit", "write", "grep", "find", "ls"]);
 
 export default function (pi: ExtensionAPI) {
-  const cwd = process.cwd();
-  const toolNames = getToolNamesToOverride();
   const indicators = new Map<string, CodemodeIndicator>();
   const liveCalls = new Set<string>();
   const stopIndicators = () => {
@@ -352,34 +272,20 @@ export default function (pi: ExtensionAPI) {
     };
   });
 
-  const factories: Record<BuiltInToolName, () => any> = {
-    read: () => createReadToolDefinition(cwd),
-    bash: () => createBashToolDefinition(cwd),
-    write: () => createWriteToolDefinition(cwd),
-    edit: () => createEditToolDefinition(cwd),
-    grep: () => createGrepToolDefinition(cwd),
-    find: () => createFindToolDefinition(cwd),
-    ls: () => createLsToolDefinition(cwd),
-  };
-
-  for (const name of toolNames) {
-    const tool = factories[name]();
-    pi.registerTool({
-      ...tool,
-      renderCall: makeRenderCall(tool.name),
-      renderResult: makeRenderResult(tool.name, tool.renderResult),
-    });
-  }
-
   // Always resolve the existing renderer: returning undefined would hide it.
   pi.registerToolRenderer?.((name, next) => {
     const original = next();
-    if (name !== "codemode" || !original) return original;
-    return makeCodemodeRenderers(original, indicators, liveCalls);
+    if (!original) return original;
+    if (name === "codemode") return makeCodemodeRenderers(original, indicators, liveCalls);
+    if (!COLLAPSED_TOOL_NAMES.has(name)) return original;
+    return {
+      ...original,
+      renderCall: makeRenderCall(name),
+      renderResult: makeRenderResult(name, original.renderResult),
+    };
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    const wrapped = toolNames.length > 0 ? toolNames.join(", ") : "none";
-    ctx.ui.notify(`Collapse Tools: outputs hidden (Cmd+O to expand) • wrapped: ${wrapped}`, "info");
+    ctx.ui.notify("Collapse Tools: outputs hidden (Cmd+O to expand)", "info");
   });
 }
